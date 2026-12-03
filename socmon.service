@@ -1,0 +1,26 @@
+[Unit]
+Description=socmon - SoC voltage and temperature logger
+Documentation=file:///home/steamos/socmon/README.txt
+After=local-fs.target
+RequiresMountsFor=/home/steamos/socmon
+
+[Service]
+Type=simple
+User=steamos
+Group=steamos
+ExecStart=/usr/bin/python3 -I /home/steamos/socmon/socmon.py --logdir /home/steamos/socmon/logs --fast-interval 0.25 --slow-interval 2 --max-file-mb 50 --max-age-days 14 --max-total-mb 8192
+Restart=always
+RestartSec=2
+# SIGTERM lets socmon write its "# STOP" line before exiting.
+KillSignal=SIGTERM
+TimeoutStopSec=5
+# Keep it light and bounded so it can never affect the headset.
+Nice=10
+CPUQuota=15%
+MemoryMax=64M
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

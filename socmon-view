@@ -1,0 +1,112 @@
+#!/bin/bash
+# socmon-view - look at live sensor values and socmon logs from the command line.
+#
+#   socmon-view live            current voltages, currents, fault flags, counters, hottest temps
+#   socmon-view watch           same as live, refreshing every second (Ctrl+C to quit)
+#   socmon-view crashes         list sessions that ended abruptly, with power-on reason after each
+#   socmon-view pon [N]         PMIC power-on/off reason registers for boot N (0 = current, -1 = previous)
+#   socmon-view columns [FILE]  list the column names in a log file
+#   socmon-view show FILE COL1,COL2,...   print chosen columns (by exact name) from a log file
+#   socmon-view last [FILE]     last 20 rows of key columns (default: newest file)
+#
+# FILE can be a full path or just the file name inside /home/steamos/socmon/logs.
+LOGS=/home/steamos/socmon/logs
+
+declare -A HW
+hwmap() { # build name -> hwmon dir map once (no external processes)
+  local h n
+  for h in /sys/class/hwmon/hwmon*; do read -r n < "$h/name" 2>/dev/null && HW[$n]=$h; done
+}
+hw() { [ ${#HW[@]} -gt 0 ] || hwmap; echo "${HW[$1]}"; }
+rd() { # rd VAR FILE: read first line of FILE into VAR with a builtin (no fork)
+  local -n _v=$1; _v=ERR; read -r _v < "$2" 2>/dev/null || true
+}
+fx() { # fx VALUE DIVISOR DECIMALS -> fixed-point string, integer math only
+  local v=$1 d=$2 p=$3 s="" i f
+  [[ $v =~ ^-?[0-9]+$ ]] || { REPLY="?"; return; }
+  [ "$v" -lt 0 ] && { s="-"; v=$(( -v )); }
+  i=$(( v / d )); f=$(( (v % d) * 10**p / d ))
+  printf -v REPLY "%s%d.%0${p}d" "$s" "$i" "$f"
+}
+resolve() { # file arg -> path (default newest)
+  if [ -z "$1" ]; then ls -t "$LOGS"/socmon-*.csv 2>/dev/null | head -1
+  elif [ -f "$1" ]; then echo "$1"
+  else echo "$LOGS/$1"; fi
+}
+show() { # file "col1,col2,..."
+  awk -F, -v cols="$2" '
+    BEGIN { n = split(cols, want, ",") }
+    /^#/ { next }
+    !hdr { for (i = 1; i <= NF; i++) pos[$i] = i
+           for (j = 1; j <= n; j++) if (!(want[j] in pos)) { print "no such column: " want[j] > "/dev/stderr"; bad = 1 }
+           if (bad) exit 1
+           hdr = 1; for (j = 1; j <= n; j++) printf "%s%s", want[j], (j < n ? "," : "\n"); next }
+    { for (j = 1; j <= n; j++) printf "%s%s", $(pos[want[j]]), (j < n ? "," : "\n") }' "$1"
+}
+
+live() {
+  local bat=/sys/class/power_supply/max1720x_bat_7-36 adc=/sys/bus/iio/devices/iio:device0
+  local st cap hl v i p m h n l x w a k val z t ty
+  [ ${#HW[@]} -gt 0 ] || hwmap
+  echo "== Battery (fuel gauge)"
+  rd st $bat/status; rd cap $bat/capacity; rd hl $bat/health; rd v $bat/voltage_now; rd i $bat/current_now
+  fx "$v" 1000000 3; v=$REPLY; fx "$i" 1000000 2; i=$REPLY
+  printf "  status %s, %s%%, health %s\n  pack %s V, current %s A\n" "$st" "$cap" "$hl" "$v" "$i"
+  echo "== Battery (PMIC ADC)"
+  rd p $adc/in_voltage_pm8550b_vbat_sns_qbg_input; rd m $adc/in_voltage_pm8550b_vbat_2s_mid_qbg_input
+  if [[ $p =~ ^[0-9]+$ && $m =~ ^[0-9]+$ ]]; then x=$(( p - m )); else x=ERR; fi
+  fx "$p" 1000000 3; p=$REPLY; fx "$m" 1000000 3; m=$REPLY; fx "$x" 1000000 3; x=$REPLY
+  printf "  pack %s V, lower cell %s V, upper cell %s V\n" "$p" "$m" "$x"
+  echo "== SoC rails (refresh every ~2 s)"
+  for n in max34417_10 max34417_12 max34417_1a; do
+    h=${HW[$n]}; [ -n "$h" ] || continue
+    for k in 0 1 2 3; do
+      rd l $h/in${k}_label; [ "$l" = ERR ] || [ "$l" = unused ] && continue
+      rd x $h/in${k}_input; rd w $h/power$((k+1))_input; fx "$w" 1000000 2
+      printf "  %-5s %5s mV  %6s W\n" "$l" "$x" "$REPLY"
+    done
+  done
+  echo "== BCL alarms (1 = active now)"
+  for n in c400000.spmi:pmic@1:sensor@4700 c400000.spmi:pmic@7:sensor@4700; do
+    h=${HW[$n]}; [ -n "$h" ] || continue
+    for a in "$h"/*_alarm; do rd val "$a"; printf "  %s %s = %s\n" "${n#c400000.spmi:}" "${a##*/}" "$val"; done
+  done
+  echo "== Charger fault flags (non-zero only)"
+  while IFS= read -r l; do [[ $l == *": 0" ]] || printf "  %s\n" "$l"; done < /sys/class/power_supply/pm8550b-charger/status_detailed
+  echo "== Fault interrupt counts since boot"
+  awk 'NR==1{n=NF; next} $NF ~ /^(max-min|critical|charger-error|vconn-oc|temp-alarm|aicl-fail)$/ {s=0; for(i=2;i<=n+1;i++) s+=$i; if (s>0 || $NF!="temp-alarm") printf "  irq %-4s %-14s %s\n", $1, $NF, s}' /proc/interrupts
+  echo "== Hottest thermal zones"
+  for z in /sys/class/thermal/thermal_zone*; do rd t $z/temp; rd ty $z/type; echo "$t $ty"; done \
+    | sort -rn | head -5 | while read -r t ty; do fx "$t" 1000 1; printf "  %-24s %s C\n" "$ty" "$REPLY"; done
+}
+
+case "$1" in
+  live) live ;;
+  watch)
+    # Build each frame off-screen, then overwrite the previous one in a single write:
+    # cursor home, each line followed by clear-to-end-of-line, then clear below.
+    el=$'\e[K'
+    trap 'printf "\e[?25h\n"; exit 0' INT TERM
+    printf '\e[?25l\e[H\e[2J'   # hide cursor, clear once at start
+    while true; do
+      frame=$(date; live 2>&1)
+      printf '\e[H%s%s\e[J' "${frame//$'\n'/$el$'\n'}" "$el"
+      sleep 1
+    done ;;
+  crashes)
+    for f in $(grep -l "previous_end=ABRUPT" "$LOGS"/socmon-*.csv 2>/dev/null | xargs -r ls -tr); do
+      s=$(grep -m1 "^# START" "$f"); p=$(grep -m1 "^# PON" "$f")
+      echo "Crashed session: $(echo "$s" | grep -o 'previous_file=[^ ]*' | cut -d= -f2)"
+      echo "  last row:  $(echo "$s" | grep -o 'previous_last_row=[^ ]*' | cut -d= -f2)"
+      echo "  next boot: $(basename "$f")"
+      echo "  PON:       $(echo "$p" | grep -oE 'PON_PON_REASON1 [^;]*|PON_POFF_REASON1 [^;]*|PON_OFF_REASON1 [^;]*|trigger: [^ ]*' | paste -sd' ' -)"
+    done ;;
+  pon) journalctl -k -b "${2:-0}" -o cat --no-pager --grep qcom-pon ;;
+  columns) f=$(resolve "$2"); grep -m1 "^time," "$f" | tr ',' '\n' | nl ;;
+  show) f=$(resolve "$2"); show "$f" "$3" ;;
+  last)
+    f=$(resolve "$2"); echo "$f"
+    bcl=$(grep -m1 "^time," "$f" | tr ',' '\n' | grep -m1 'pmic@1\.7100\.critical')
+    show "$f" "time,psy.max1720x_bat_7-36.voltage_now[uV],psy.max1720x_bat_7-36.current_now[uA],psy.max1720x_bat_7-36.capacity[%],hwmon.max34417_10.vph[mV],${bcl:-time},therm.cpu7-middle-thermal[mC]" | tail -20 | column -t -s, ;;
+  *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac
